@@ -251,6 +251,9 @@ static void read_idcode(void)
 {
     char t[20];
     swd_bus_lock();
+    swd_line_reset();
+    swd_jtag_to_swd();
+    swd_line_reset();
     esp_err_t e = swd_read_idcode(&s_idcode);
     s_idcode_ok = (e == ESP_OK);
     swd_bus_unlock();

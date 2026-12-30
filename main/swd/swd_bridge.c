@@ -13,7 +13,7 @@
 static const char *TAG = "swd";
 
 /* ---- SWD timing helper ----
- * Target ~1 MHz bit-bang: 1 us per half-clock.
+ * Target ~100 kHz bit-bang: 5 us per half-clock.
  * esp_rom_delay_us is cycle-accurate and doesn't need a running FreeRTOS
  * tick, so we use it for consistent SWCLK timing.
  */
@@ -170,63 +170,37 @@ static esp_err_t swd_transfer(bool apnp, bool rnw, uint8_t addr,
     int par = (apnp ? 1 : 0) ^ (rnw ? 1 : 0) ^ a2 ^ a3;
     if (par) header |= (1 << 5);
 
-    /* Write header */
+    /* SWD idle is LOW. End a line reset before the first start bit. */
+    swd_write_bits(0, 4);
     swd_write_bits(header, 8);
-
-    /* Turnaround: 1 idle clock (SWDIO as input) */
     swdio_dir_in();
     clock_pulse();
-
-    /* Read 3-bit ACK (SWDIO already in input mode) */
     uint32_t ack = swd_read_bits(3);
     s_last_ack = ack;
 
-    if (ack == 0x1) {
-        /* OK ACK */
-        if (rnw) {
-            /* Read 32-bit data + parity (SWDIO stays input) */
-            uint32_t data = swd_read_bits(32);
-            int par_bit = swd_read_bit();
-            swdio_dir_out();
-
-            if (parity_odd(data, 32) != par_bit) {
-                ESP_LOGE(TAG, "SWD read parity error (addr=0x%X)", addr);
-                return ESP_ERR_INVALID_CRC;
-            }
-            if (data_out) *data_out = data;
-        } else {
-            /* Write 32-bit data + parity */
-            swdio_dir_out();
-            for (int i = 0; i < 32; i++) {
-                swd_write_bit((data_in >> i) & 1);
-            }
-            int par = parity_odd(data_in, 32);
-            swd_write_bit(par);
-        }
-
-        /* Turnaround: 1 idle clock */
-        swdio_dir_in();
-        clock_pulse();
-        swdio_dir_out();
-
-        /* Idle: 2 extra clocks with SWDIO high */
-        swdio_high();
-        clock_pulse();
-        clock_pulse();
-
-        return ESP_OK;
-    } else if (ack == 0x2) {
-        /* WAIT */
-        ESP_LOGW(TAG, "SWD WAIT (addr=0x%X)", addr);
-        swdio_dir_out();
-        return ESP_ERR_TIMEOUT;
-    } else {
-        /* Fault (0x4) or no response (0x0) */
-        ESP_LOGE(TAG, "SWD %s (addr=0x%X ack=0x%X)",
-                 (ack == 0x4) ? "FAULT" : "NO-RESPONSE", addr, ack);
-        swdio_dir_out();
-        return ESP_FAIL;
+    uint32_t data = 0;
+    int parity = 0;
+    if (ack == 1 && rnw) {
+        data = swd_read_bits(32);
+        parity = swd_read_bit();
     }
+
+    /* Target releases the wire after the read parity or the write ACK.
+     * Stay high-impedance for the entire turnaround, including errors. */
+    clock_pulse();
+    swdio_low();
+    swdio_dir_out();
+    if (ack == 1 && !rnw) {
+        swd_write_bits(data_in, 32);
+        swd_write_bit(parity_odd(data_in, 32));
+    }
+    swd_write_bits(0, 8);
+    if (ack != 1) return ack == 2 ? ESP_ERR_TIMEOUT : ESP_FAIL;
+    if (rnw) {
+        if (parity_odd(data, 32) != parity) return ESP_ERR_INVALID_CRC;
+        if (data_out) *data_out = data;
+    }
+    return ESP_OK;
 }
 
 /* ================================================================ */
