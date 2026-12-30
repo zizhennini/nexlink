@@ -30,6 +30,7 @@
 #include "esp_timer.h"
 #include "esp_system.h"
 #include "esp_ota_ops.h"
+#include "esp_app_desc.h"
 #include "esp_partition.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -777,20 +778,30 @@ static const char s_index_html[] =
 "};\n"
 "\n"
 "/* ---------------- WiFi 配网 ---------------- */\n"
-"$(\"wifiScan\").onclick = function () {\n"
-"    var box = $(\"wifiList\");\n"
-"    box.innerHTML = '<button disabled>扫描中…</button>';\n"
-"    fetch(\"/api/wifi\").then(function (r) { return r.json(); }).then(function (list) {\n"
-"        box.innerHTML = \"\";\n"
-"        if (!list || !list.length) { box.innerHTML = '<button disabled>没有发现网络</button>'; return; }\n"
-"        list.forEach(function (a) {\n"
-"            var b = document.createElement(\"button\");\n"
+"$(\"wifiScan\").onclick = async function () {\n"
+"    const box = $(\"wifiList\");\n"
+"    this.disabled = true;\n"
+"    box.textContent = \"正在扫描 2.4 GHz 网络…\";\n"
+"    try {\n"
+"        const r = await fetch(\"/api/wifi\", {cache:\"no-store\"});\n"
+"        const list = await r.json();\n"
+"        if (!r.ok || !Array.isArray(list)) throw Error(\"scan\");\n"
+"        box.textContent = list.length ? \"\" : \"未发现 2.4 GHz 网络，可手动填写名称\";\n"
+"        for (const a of list) {\n"
+"            const b = document.createElement(\"button\");\n"
 "            b.className = \"btn\";\n"
-"            b.innerHTML = \"<span>\" + (a.ssid || \"(隐藏网络)\") + '</span><span class=\"sig\">' + a.rssi + \" dBm</span>\";\n"
-"            b.onclick = function () { $(\"wifiSsid\").value = a.ssid || \"\"; };\n"
+"            const name = document.createElement(\"span\");\n"
+"            name.textContent = a.ssid;\n"
+"            const signal = document.createElement(\"span\");\n"
+"            signal.className = \"sig\";\n"
+"            signal.textContent = a.rssi + \" dBm\";\n"
+"            b.append(name, signal);\n"
+"            b.onclick = () => { $(\"wifiSsid\").value = a.ssid; };\n"
 "            box.appendChild(b);\n"
-"        });\n"
-"    }).catch(function () { box.innerHTML = '<button disabled>扫描失败</button>'; });\n"
+"        }\n"
+"    } catch (e) {\n"
+"        box.textContent = \"扫描失败，请保持连接 NexLink 热点后重试，或手动填写 2.4 GHz 网络名称\";\n"
+"    } finally { this.disabled = false; }\n"
 "};\n"
 "$(\"wifiConnect\").onclick = function () {\n"
 "    var s = $(\"wifiSsid\").value;\n"
@@ -800,7 +811,7 @@ static const char s_index_html[] =
 "        method: \"POST\",\n"
 "        headers: { \"Content-Type\": \"application/x-www-form-urlencoded\" },\n"
 "        body: body\n"
-"    }).then(function () { toast(\"正在连接，稍后查看状态页\", \"ok\"); })\n"
+"    }).then(function (r) { if (!r.ok) throw Error(); toast(\"已提交，请查看屏幕 IP，失败后重新连接热点\", \"ok\"); })\n"
 "      .catch(function () { toast(\"提交失败\", \"err\"); });\n"
 "};\n"
 "\n"
@@ -1055,6 +1066,10 @@ static esp_err_t status_api_handler(httpd_req_t *req)
 
     /* Which OTA slot is running, and has it been confirmed healthy? */
     const esp_partition_t *run = esp_ota_get_running_partition();
+    char elf[65];
+    const esp_app_desc_t *app = esp_app_get_description();
+    for (size_t i = 0; i < sizeof(app->app_elf_sha256); ++i)
+        snprintf(elf + 2 * i, 3, "%02x", (unsigned)app->app_elf_sha256[i]);
     esp_ota_img_states_t ostate;
     const char *ostate_s = "ok";
     if (run && esp_ota_get_state_partition(run, &ostate) == ESP_OK &&
@@ -1088,7 +1103,7 @@ static esp_err_t status_api_handler(httpd_req_t *req)
     char menustate[48];
     dash_get_state(menustate, sizeof(menustate));
 
-    char json[768];
+    char json[896];
     snprintf(json, sizeof(json),
              "{\"wifi\":\"%s\",\"ip\":\"%s\",\"ssid\":\"%s\",\"rssi\":%d,"
              "\"baud\":%lu,\"rx\":%lu,\"tx\":%lu,"
@@ -1098,7 +1113,7 @@ static esp_err_t status_api_handler(httpd_req_t *req)
              "\"ttl_to_dut\":%lu,\"ttl_to_host\":%lu,"
              "\"debug\":%d,\"debug_io\":\"%s\","
              "\"menu\":\"%s\","
-             "\"slot\":\"%s\",\"ota\":\"%s\"}",
+             "\"slot\":\"%s\",\"ota\":\"%s\",\"project\":\"nexlink\",\"elf\":\"%s\",\"oled_frames\":%lu}",
              wstate, ipbuf, ssid, rssi, (unsigned long)baud,
              (unsigned long)serial_bridge_get_rx_count(),
              (unsigned long)serial_bridge_get_tx_count(),
@@ -1114,7 +1129,7 @@ static esp_err_t status_api_handler(httpd_req_t *req)
              (unsigned long)usb_ttl_get_to_host(),
              debug_pins_claimed() ? 1 : 0, debug_io,
              menustate,
-             run ? run->label : "?", ostate_s);
+             run ? run->label : "?", ostate_s, elf, (unsigned long)oled_frame_count());
 
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_send(req, json, -1);
@@ -1598,16 +1613,10 @@ static esp_err_t dut_reset_api_handler(httpd_req_t *req)
  * that page, which is exactly the native SSD1306 memory order. */
 static esp_err_t lcd_api_handler(httpd_req_t *req)
 {
-    const uint8_t *fb = oled_get_fb();
-    httpd_resp_set_type(req, "application/octet-stream");
-    if (!fb) {
-        return httpd_resp_send(req, "", 0);   /* panel not ready yet -> empty */
-    }
-    /* Snapshot before send: the UI task is redrawing s_fb concurrently, so
-     * handing out the live pointer would let the client read a half-updated
-     * frame. 1 KB memcpy beats tearing across the whole TCP send window. */
     static uint8_t snap[OLED_FB_BYTES];
-    memcpy(snap, fb, OLED_FB_BYTES);
+    httpd_resp_set_type(req, "application/octet-stream");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    if (!oled_snapshot(snap)) return httpd_resp_send(req, "", 0);
     return httpd_resp_send(req, (const char *)snap, OLED_FB_BYTES);
 }
 
@@ -2226,58 +2235,53 @@ static esp_err_t swd_debug_handler(httpd_req_t *req)
 /* GET /api/wifi - scan and return SSID list as JSON array */
 static esp_err_t wifi_scan_api_handler(httpd_req_t *req)
 {
-    wifi_scan_config_t scan_cfg = { 0 };
-    esp_err_t serr = esp_wifi_scan_start(&scan_cfg, true);
-    if (serr != ESP_OK) {
-        /* Scanning needs an active STA interface; in pure-AP mode this
-         * fails. Report it instead of pretending there are no networks. */
-        ESP_LOGW(TAG, "wifi scan failed: %s", esp_err_to_name(serr));
-        httpd_resp_set_type(req, "application/json");
-        return httpd_resp_send(req, "{\"error\":\"scan failed\"}", -1);
-    }
-
-    uint16_t ap_num = 0;
-    esp_wifi_scan_get_ap_num(&ap_num);
-    if (ap_num > 20) ap_num = 20;
-
-    wifi_ap_record_t aps[20];
-    esp_wifi_scan_get_ap_records(&ap_num, aps);
-
-    char json[2048];
-    int pos = 0;
-    pos += snprintf(json + pos, sizeof(json) - pos, "[");
-
-    /* Deduplicate SSIDs */
-    char seen[20][33];
-    int seen_n = 0;
-
-    for (int i = 0; i < ap_num && pos < (int)sizeof(json) - 100; i++) {
-        bool dup = false;
-        for (int j = 0; j < seen_n; j++) {
-            if (strcmp(seen[j], (char *)aps[i].ssid) == 0) { dup = true; break; }
-        }
-        if (dup) continue;
-        if (seen_n < 20) {
-            strncpy(seen[seen_n], (char *)aps[i].ssid, 32);
-            seen[seen_n][32] = '\0';
-            seen_n++;
-        }
-        if (pos > 1) pos += snprintf(json + pos, sizeof(json) - pos, ",");
-        pos += snprintf(json + pos, sizeof(json) - pos,
-                        "{\"ssid\":\"%s\",\"rssi\":%d}",
-                        (char *)aps[i].ssid, aps[i].rssi);
-    }
-    pos += snprintf(json + pos, sizeof(json) - pos, "]");
-
+    /* This server dispatches URI handlers serially. Keep AP records off
+     * the HTTP task's stack and return only distinct network names. */
+    static wifi_ap_record_t aps[20];
+    uint16_t count = 20;
     httpd_resp_set_type(req, "application/json");
-    return httpd_resp_send(req, json, -1);
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    esp_err_t err = esp_wifi_scan_start(NULL, true);
+    if (err == ESP_OK) {
+        err = esp_wifi_scan_get_ap_records(&count, aps);
+        if (err != ESP_OK) esp_wifi_clear_ap_list();
+    }
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "WiFi scan: %s", esp_err_to_name(err));
+        httpd_resp_set_status(req, "503 Service Unavailable");
+        return httpd_resp_sendstr(req, "{\"error\":\"scan failed\"}");
+    }
+    cJSON *list = cJSON_CreateArray();
+    if (!list) goto oom;
+    for (int i = 0; i < count; i++) {
+        const char *name = (const char *)aps[i].ssid;
+        int j = 0;
+        while (j < i && strcmp(name, (const char *)aps[j].ssid)) j++;
+        if (j < i || !*name) continue;
+        cJSON *ap = cJSON_CreateObject();
+        if (!ap || !cJSON_AddStringToObject(ap, "ssid", name) ||
+            !cJSON_AddNumberToObject(ap, "rssi", aps[i].rssi) ||
+            !cJSON_AddItemToArray(list, ap)) {
+            cJSON_Delete(ap);
+            goto oom;
+        }
+    }
+    char *json = cJSON_PrintUnformatted(list);
+    if (!json) goto oom;
+    cJSON_Delete(list);
+    err = httpd_resp_sendstr(req, json);
+    cJSON_free(json);
+    return err;
+oom:
+    cJSON_Delete(list);
+    return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Not enough memory");
 }
 
 /* POST /api/wifi - set WiFi credentials and connect.
  * Body: "ssid=xxx&pass=yyy" (URL-encoded form data) */
 static esp_err_t wifi_set_api_handler(httpd_req_t *req)
 {
-    char buf[256];
+    char buf[320];
     int total = req->content_len;
     if (total <= 0 || total >= (int)sizeof(buf)) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad body");
@@ -2286,19 +2290,22 @@ static esp_err_t wifi_set_api_handler(httpd_req_t *req)
     int received = 0;
     while (received < total) {
         int n = httpd_req_recv(req, buf + received, total - received);
-        if (n <= 0) break;
+        if (n <= 0) return ESP_FAIL;
         received += n;
     }
     buf[received] = '\0';
 
-    char ssid_enc[64] = {0}, pass_enc[128] = {0};
-    httpd_query_key_value(buf, "ssid", ssid_enc, sizeof(ssid_enc));
-    httpd_query_key_value(buf, "pass", pass_enc, sizeof(pass_enc));
+    char ssid_enc[97] = {0}, pass_enc[193] = {0};
+    if (httpd_query_key_value(buf, "ssid", ssid_enc, sizeof(ssid_enc)) != ESP_OK ||
+        httpd_query_key_value(buf, "pass", pass_enc, sizeof(pass_enc)) == ESP_ERR_HTTPD_RESULT_TRUNC)
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad form");
     /* httpd_query_key_value does NOT percent-decode; SSIDs/passwords with
      * spaces, % or + survive only after url_decode_inplace(). */
     url_decode_inplace(ssid_enc);
     url_decode_inplace(pass_enc);
 
+    if (strlen(ssid_enc) > 32 || strlen(pass_enc) > 64)
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "field too long");
     char ssid[33], pass[65];
     /* strlcpy always NUL-terminates and silences -Wstringop-truncation. */
     strlcpy(ssid, ssid_enc, sizeof(ssid));
@@ -2309,9 +2316,14 @@ static esp_err_t wifi_set_api_handler(httpd_req_t *req)
             httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "pass too short");
             return ESP_FAIL;
         }
-        wifi_manager_set_credentials(ssid, pass);
+        httpd_resp_set_status(req, "202 Accepted");
         httpd_resp_set_type(req, "text/plain");
-        return httpd_resp_send(req, "OK", 2);
+        esp_err_t sent = httpd_resp_sendstr(req, "Connecting");
+        if (sent != ESP_OK) return sent;
+        vTaskDelay(pdMS_TO_TICKS(500));
+        if (wifi_manager_set_credentials(ssid, pass) != ESP_OK)
+            ESP_LOGW(TAG, "Provisioning failed; check the device hotspot");
+        return ESP_OK;
     }
     httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "no ssid");
     return ESP_FAIL;

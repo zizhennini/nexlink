@@ -56,6 +56,11 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
                                int32_t event_id, void *event_data)
 {
     if (event_base == WIFI_EVENT) {
+        /* In APSTA the station is scan-only. Never autojoin stale credentials. */
+        if (event_id == WIFI_EVENT_STA_START || event_id == WIFI_EVENT_STA_DISCONNECTED) {
+            wifi_mode_t mode;
+            if (esp_wifi_get_mode(&mode) != ESP_OK || mode != WIFI_MODE_STA) return;
+        }
         switch (event_id) {
         case WIFI_EVENT_STA_START:
             ESP_LOGI(TAG, "STA started, connecting...");
@@ -88,6 +93,8 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
             break;
         }
     } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
+        wifi_mode_t mode;
+        if (esp_wifi_get_mode(&mode) != ESP_OK || mode != WIFI_MODE_STA) return;
         const ip_event_got_ip_t *event = (ip_event_got_ip_t *)event_data;
         snprintf(s_ip_str, sizeof(s_ip_str), IPSTR, IP2STR(&event->ip_info.ip));
         ESP_LOGI(TAG, "STA got IP: %s", s_ip_str);
@@ -149,15 +156,15 @@ static esp_err_t start_ap_mode_internal(void)
     strlcpy((char *)ap_config.ap.password, WIFI_AP_PASSWORD,
             sizeof(ap_config.ap.password));
 
-    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_AP));
+    if (!s_sta_netif) s_sta_netif = esp_netif_create_default_wifi_sta();
+    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_APSTA));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &ap_config));
     ESP_ERROR_CHECK(esp_wifi_start());
 
     s_state = WIFI_STATE_AP_MODE;
     strlcpy(s_ip_str, "192.168.4.1", sizeof(s_ip_str));
 
-    ESP_LOGI(TAG, "AP ready: SSID=\"%s\", PW=\"%s\", IP=%s",
-             ap_ssid, WIFI_AP_PASSWORD, s_ip_str);
+    ESP_LOGI(TAG, "AP ready: SSID=%s IP=%s", ap_ssid, s_ip_str);
     return ESP_OK;
 }
 
@@ -182,9 +189,9 @@ static esp_err_t connect_sta_internal(const char *ssid, const char *password)
     esp_wifi_stop();
 
     wifi_config_t sta_config = {0};
-    strlcpy((char *)sta_config.sta.ssid, ssid, sizeof(sta_config.sta.ssid));
-    strlcpy((char *)sta_config.sta.password, password,
-            sizeof(sta_config.sta.password));
+    /* Full-length SSIDs and PSKs fill the IDF field without a terminator. */
+    memcpy(sta_config.sta.ssid, ssid, strnlen(ssid, sizeof(sta_config.sta.ssid)));
+    memcpy(sta_config.sta.password, password, strnlen(password, sizeof(sta_config.sta.password)));
     /* Enforce WPA2 minimum for secured networks; an empty password means an
      * OPEN network, whose authmode is below WPA2 and would otherwise be
      * rejected by the threshold. */
@@ -367,7 +374,9 @@ esp_err_t wifi_manager_set_credentials(const char *ssid, const char *password)
         s_ip_str[0] = '\0';
     }
 
-    return connect_sta_internal(ssid, password);
+    err = connect_sta_internal(ssid, password);
+    if (err != ESP_OK) start_ap_mode_internal();
+    return err;
 }
 
 esp_err_t wifi_manager_clear_credentials(void)
@@ -423,5 +432,7 @@ esp_err_t wifi_manager_connect_sta(void)
         s_ip_str[0] = '\0';
     }
 
-    return connect_sta_internal(ssid, pass);
+    esp_err_t result = connect_sta_internal(ssid, pass);
+    if (result != ESP_OK) start_ap_mode_internal();
+    return result;
 }

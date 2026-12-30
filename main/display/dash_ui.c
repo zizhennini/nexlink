@@ -9,18 +9,16 @@
  *   SW2 long   back to the first screen
  *
  * Layout (128x64):
- *   y 0..15  title row   - professional screen name (left), page n/6 (right)
+ *   y 0..15  title row   - pulse, title and six page marks
  *   y16..31  data row A
  *   y32..47  data row B
- *   y48..63  ACTION BAR   - solid black button naming exactly what SW2 does,
- *                           so the current entry is always obvious (the key
- *                           name "SW2" is deliberately NOT printed).
+ *   y48..63  ACTION BAR   - SW2 keycap and contextual action.
  *
  * A one-time boot animation ("NexLink" 2x logo + progress bar) is played by
  * dash_boot_animation() from the UI task, before the first dashboard paint.
  *
  * Screens (titles use the professional names):
- *   1 STATUS  WiFi state + IP                 (action: reconnect WiFi)
+ *   1 STATUS  WiFi, USB + IP                  (action: reconnect WiFi)
  *   2 UART    two live serial lines           (action: toggle HEX/text)
  *   3 SWD     SWCLK/SWDIO pins + IDCODE       (action: read IDCODE)
  *   4 TARGET  NRST pin + IDCODE               (action: reset target)
@@ -44,7 +42,7 @@
 
 #include "oled_ssd1306.h"
 #include "font8x16.h"
-#include "cjk_font.h"
+#include "dash_view.h"
 #include "pinout.h"
 #include "pin_config.h"
 #include "serial_bridge.h"
@@ -56,30 +54,13 @@
 static const char *TAG = "dash";
 
 /* ---- geometry ---- */
-#define ROW_TITLE   0
-#define ROW_A       16
-#define ROW_B       32
-#define ROW_ACTION  48
-#define COLS        16
-
-typedef enum {
-    SCR_OVERVIEW = 0,
-    SCR_SERIAL,
-    SCR_SWD,
-    SCR_TARGET,
-    SCR_PWM,
-    SCR_USB,
-    SCR_COUNT
-} screen_t;
-
 static screen_t s_screen = SCR_OVERVIEW;
 
 /* ---- UART live ring ---- */
-#define RX_LINES   2
-#define RX_LINE_SZ 17
 static char s_rx[RX_LINES][RX_LINE_SZ];
 static int  s_rx_head, s_rx_used, s_rx_col;
-static volatile bool s_rx_hex;
+static bool s_rx_hex, s_rx_pending_line;
+static void clear_rx_locked(void);
 static portMUX_TYPE s_rx_mux = portMUX_INITIALIZER_UNLOCKED;
 
 /* ---- command ring ---- */
@@ -100,261 +81,12 @@ static bool     s_idcode_ok;
 static SemaphoreHandle_t s_kick;
 static void kick(void) { if (s_kick) xSemaphoreGive(s_kick); }
 
-/* ================================================================== */
-/*  Mixed ASCII / CJK text                                            */
-/* ================================================================== */
-static const cjk_glyph_t *cjk_find(uint16_t cp)
-{
-    for (size_t i = 0; i < CJK_GLYPH_COUNT; i++)
-        if (cjk_table[i].cp == cp) return &cjk_table[i];
-    return NULL;
-}
-
-/* Decode one UTF-8 code point from *pp, advancing the pointer. */
-static uint32_t utf8_next(const uint8_t **pp)
-{
-    const uint8_t *p = *pp;
-    uint32_t cp; int n;
-    if (*p < 0x80) { cp = *p; n = 1; }
-    else if ((*p & 0xE0) == 0xC0) { cp = *p & 0x1F; n = 2; }
-    else if ((*p & 0xF0) == 0xE0) { cp = *p & 0x0F; n = 3; }
-    else { cp = 0xFFFD; n = 1; }
-    bool bad = false;
-    for (int i = 1; i < n; i++) {
-        if ((p[i] & 0xC0) == 0x80) cp = (cp << 6) | (p[i] & 0x3F);
-        else bad = true;
-    }
-    *pp = p + n;
-    return bad ? 0xFFFD : cp;
-}
-
-/* Pixel width of a mixed string: ASCII cells 8px, CJK cells 16px. */
-static int mix_width(const char *s)
-{
-    int x = 0;
-    const uint8_t *p = (const uint8_t *)s;
-    while (*p) {
-        uint32_t cp = utf8_next(&p);
-        x += (cp < 0x80) ? 8 : 16;
-    }
-    return x;
-}
-
-/* Draw a UTF-8 string at x; ASCII cells 8px, CJK 16px. Returns ending x.
- * Glyphs past the right edge are clipped; a missing CJK glyph still keeps
- * its 16px cell so following text never shifts. inv = inverse video. */
-static int draw_mix_inv(int x, int y, const char *s, bool inv)
-{
-    const uint8_t *p = (const uint8_t *)s;
-    while (*p) {
-        uint32_t cp = utf8_next(&p);
-        if (cp < 0x80) {
-            if (x + 8 <= OLED_WIDTH) oled_char(x, y, (char)cp, inv);
-            x += 8;
-        } else {
-            const cjk_glyph_t *g = cjk_find((uint16_t)cp);
-            if (g && x + 16 <= OLED_WIDTH)
-                oled_bitmap(x, y, 16, 16, g->d, inv);
-            x += 16;
-        }
-    }
-    return x;
-}
-
-static int draw_mix(int x, int y, const char *s)
-{
-    return draw_mix_inv(x, y, s, false);
-}
-
-/* Title row: screen name on the left, "n/6" on the right, thin rule under. */
-static void title_row(const char *name, int idx)
-{
-    oled_fill_rect(0, 0, OLED_WIDTH, 16, false);
-    oled_text(0, 0, name, false);
-    char p[8];
-    snprintf(p, sizeof(p), "%d/%d", idx, (int)SCR_COUNT);
-    oled_text(OLED_WIDTH - (int)strlen(p) * 8, 0, p, false);
-    oled_hline(0, 15, OLED_WIDTH, true);
-}
-
-/* One full-width content row; always cleared first so nothing can smear. */
-static void content_row(int y, const char *s)
-{
-    oled_fill_rect(0, y, OLED_WIDTH, 16, false);
-    draw_mix(0, y, s);
-}
-
-/* The action bar: a solid highlighted "button" on the last row whose caption
- * says exactly what SW2 does on this screen. Inverse video = lit bar with
- * black glyphs, the standard selection highlight. */
-static void action_bar(const char *text)
-{
-    int w = mix_width(text);
-    int bw = w + 10;
-    if (bw > OLED_WIDTH) bw = OLED_WIDTH;
-    oled_fill_rect(0, ROW_ACTION, OLED_WIDTH, 16, false);  /* clear row    */
-    oled_fill_rect(0, ROW_ACTION, bw, 16, true);           /* lit bar      */
-    draw_mix_inv(5, ROW_ACTION, text, true);               /* black glyphs */
-}
-
-/* Signal-strength bars for the WiFi row. */
-static void sig_bars(int x, int rssi)
-{
-    int n = rssi >= -55 ? 5 : rssi >= -62 ? 4 : rssi >= -70 ? 3 :
-            rssi >= -80 ? 2 : 1;
-    for (int i = 0; i < 5; i++) {
-        int h = 3 + i * 2;
-        if (i < n) oled_fill_rect(x + i * 4, ROW_A + 14 - h, 2, h, true);
-    }
-}
-
 /* Professional USB role name. */
 static const char *usb_role_name(uint8_t m)
 {
     if (m == USB_MODE_DAP) return "DAP";
     if (m == USB_MODE_TTL) return "TTL";
     return "OFF";
-}
-
-/* IDCODE row shared by the SWD and TARGET screens. */
-static void idcode_row(int y)
-{
-    char line[20];
-    if (s_idcode_ok) snprintf(line, sizeof(line), "ID 0x%08lX",
-                              (unsigned long)s_idcode);
-    else             snprintf(line, sizeof(line), "ID 无目标");
-    content_row(y, line);
-}
-
-/* ================================================================== */
-/*  SCREEN 1 - STATUS                                                 */
-/* ================================================================== */
-static void scr_overview(void)
-{
-    title_row("STATUS", 1);
-
-    wifi_state_t st = wifi_manager_get_state();
-    if (st == WIFI_STATE_CONNECTED_STA) {
-        content_row(ROW_A, "WiFi 已连接");
-        wifi_ap_record_t ar;
-        if (esp_wifi_sta_get_ap_info(&ar) == ESP_OK) sig_bars(104, ar.rssi);
-    } else if (st == WIFI_STATE_AP_MODE) {
-        content_row(ROW_A, "WiFi 热点模式");
-    } else if (st == WIFI_STATE_CONNECTING) {
-        content_row(ROW_A, "WiFi 连接中");
-    } else {
-        content_row(ROW_A, "WiFi 未连接");
-    }
-
-    char ip[16] = "-";
-    wifi_manager_get_ip_str(ip, sizeof(ip));
-    char line[20];
-    snprintf(line, sizeof(line), "IP %s", ip);
-    content_row(ROW_B, line);
-
-    action_bar("> 重连 WiFi");
-}
-
-/* ================================================================== */
-/*  SCREEN 2 - UART                                                   */
-/* ================================================================== */
-static void scr_serial(void)
-{
-    title_row("UART", 2);
-
-    portENTER_CRITICAL(&s_rx_mux);
-    int n = s_rx_used < RX_LINES ? s_rx_used : RX_LINES;
-    char snap[RX_LINES][RX_LINE_SZ];
-    for (int i = 0; i < RX_LINES; i++) {
-        int idx = (s_rx_head - n + 1 + i + RX_LINES * 2) % RX_LINES;
-        if (n > i) memcpy(snap[i], s_rx[idx], RX_LINE_SZ);
-        else       snap[i][0] = '\0';
-    }
-    portEXIT_CRITICAL(&s_rx_mux);
-
-    static const int ys[RX_LINES] = { ROW_A, ROW_B };
-    for (int i = 0; i < RX_LINES; i++) {
-        if (n == 0 && i == 0) content_row(ys[i], "等待数据...");
-        else                 content_row(ys[i], snap[i]);
-    }
-
-    action_bar(s_rx_hex ? "> 切换为文本" : "> 切换为 HEX");
-}
-
-/* ================================================================== */
-/*  SCREEN 3 - SWD                                                    */
-/* ================================================================== */
-static void scr_swd(void)
-{
-    char line[22];
-    title_row("SWD", 3);
-
-    snprintf(line, sizeof(line), "SWD CLK%d DIO%d",
-             pin_config_swclk(), pin_config_swdio());
-    content_row(ROW_A, line);
-    idcode_row(ROW_B);
-
-    action_bar("> 读取 IDCODE");
-}
-
-/* ================================================================== */
-/*  SCREEN 4 - TARGET                                                 */
-/* ================================================================== */
-static void scr_target(void)
-{
-    char line[20];
-    title_row("TARGET", 4);
-
-    snprintf(line, sizeof(line), "NRST IO%d", pin_config_nrst());
-    content_row(ROW_A, line);
-    idcode_row(ROW_B);
-
-    action_bar("> 复位目标");
-}
-
-/* ================================================================== */
-/*  SCREEN 5 - PWM                                                    */
-/* ================================================================== */
-static void scr_pwm(void)
-{
-    char line[20];
-    title_row("PWM", 5);
-
-    float f, d;
-    pwm_mon_get(&f, &d);
-    if (f <= 0) {
-        content_row(ROW_A, "频率 --");
-    } else if (f >= 1000) {
-        snprintf(line, sizeof(line), "频率 %.2f kHz", f / 1000.0);
-        content_row(ROW_A, line);
-    } else {
-        snprintf(line, sizeof(line), "频率 %.0f Hz", f);
-        content_row(ROW_A, line);
-    }
-
-    snprintf(line, sizeof(line), "占空 %.1f%%", d);
-    content_row(ROW_B, line);
-
-    action_bar(pwm_out_running() ? "> 停止输出" : "> 输出 1kHz");
-}
-
-/* ================================================================== */
-/*  SCREEN 6 - USB                                                    */
-/* ================================================================== */
-static void scr_usb(void)
-{
-    char line[20];
-    title_row("USB", 6);
-
-    uint8_t m = pin_config_usb_mode();
-    uint8_t next = (uint8_t)((m + 1) % 3);
-
-    snprintf(line, sizeof(line), "角色 %s", usb_role_name(m));
-    content_row(ROW_A, line);
-    content_row(ROW_B, "切换后重启");
-
-    snprintf(line, sizeof(line), "> 切换为 %s", usb_role_name(next));
-    action_bar(line);
 }
 
 /* ================================================================== */
@@ -413,25 +145,70 @@ void dash_boot_animation(void)
 /* ================================================================== */
 /*  Render                                                            */
 /* ================================================================== */
+static void capture_uart(dash_frame_t *v)
+{
+    portENTER_CRITICAL(&s_rx_mux);
+    int n = s_rx_used < RX_LINES ? s_rx_used : RX_LINES;
+    v->lines = n;
+    v->hex = s_rx_hex;
+    for (int i = 0; i < RX_LINES; i++) {
+        int idx = (s_rx_head - n + 1 + i + RX_LINES * 2) % RX_LINES;
+        if (n > i) memcpy(v->rx[i], s_rx[idx], RX_LINE_SZ);
+        else       v->rx[i][0] = '\0';
+    }
+    portEXIT_CRITICAL(&s_rx_mux);
+}
+
+static void capture_network(dash_frame_t *v)
+{
+    wifi_state_t st = wifi_manager_get_state();
+    v->network = st == WIFI_STATE_CONNECTED_STA ? "STA" :
+                      st == WIFI_STATE_AP_MODE ? "AP" :
+                      st == WIFI_STATE_CONNECTING ? "JOIN" : "OFF";
+    if (st == WIFI_STATE_CONNECTED_STA) {
+        wifi_ap_record_t ar;
+        v->has_rssi = esp_wifi_sta_get_ap_info(&ar) == ESP_OK;
+        if (v->has_rssi) v->rssi = ar.rssi;
+    }
+    wifi_manager_get_ip_str(v->ip, sizeof(v->ip));
+}
+
 void dash_render(void)
 {
-    switch (s_screen) {
-    case SCR_OVERVIEW: scr_overview(); break;
-    case SCR_SERIAL:   scr_serial();   break;
-    case SCR_SWD:      scr_swd();      break;
-    case SCR_TARGET:   scr_target();   break;
-    case SCR_PWM:      scr_pwm();      break;
-    case SCR_USB:      scr_usb();      break;
-    default: break;
+    dash_frame_t frame = {.page = s_screen, .idcode = s_idcode, .idcode_ok = s_idcode_ok};
+    switch (frame.page) {
+    case SCR_OVERVIEW:
+        capture_network(&frame);
+        frame.usb = usb_role_name(pin_config_usb_mode());
+        break;
+    case SCR_SERIAL:
+        capture_uart(&frame);
+        break;
+    case SCR_SWD:
+        frame.swclk = pin_config_swclk();
+        frame.swdio = pin_config_swdio();
+        break;
+    case SCR_TARGET:
+        frame.nrst = pin_config_nrst();
+        break;
+    case SCR_PWM:
+        pwm_mon_get(&frame.frequency, &frame.duty);
+        frame.pwm_unassigned = pin_config_pwm() < 0;
+        frame.running = pwm_out_running();
+        break;
+    case SCR_USB: {
+        uint8_t mode = pin_config_usb_mode();
+        frame.usb = usb_role_name(mode);
+        frame.next_usb = usb_role_name((mode + 1) % 3);
+        break;
     }
-
-    /* A toast temporarily replaces the action-bar button. */
-    if (s_toast_until_us && esp_timer_get_time() < s_toast_until_us) {
-        oled_fill_rect(0, ROW_ACTION, OLED_WIDTH, 16, false);
-        draw_mix(0, ROW_ACTION, s_toast);
-    } else {
+    default: return;
+    }
+    if (s_toast_until_us && esp_timer_get_time() < s_toast_until_us)
+        frame.toast = s_toast;
+    else
         s_toast_until_us = 0;
-    }
+    dash_view_draw(&frame);
     oled_flush();
 }
 
@@ -491,8 +268,10 @@ static void do_action(void)
         break;
 
     case SCR_SERIAL:
+        portENTER_CRITICAL(&s_rx_mux);
         s_rx_hex = !s_rx_hex;
-        dash_clear_rx();
+        clear_rx_locked();
+        portEXIT_CRITICAL(&s_rx_mux);
         toast(s_rx_hex ? "HEX模式" : "文本模式", 700);
         break;
 
@@ -518,8 +297,8 @@ static void do_action(void)
         } else {
             int gpio = pin_config_pwm();
             if (gpio < 0) { toast("无PWM", 800); break; }
-            pwm_out_start(gpio, 1000, 50);
-            toast("开始输出", 800);
+            esp_err_t err = pwm_out_start(gpio, 1000, 50);
+            toast(err == ESP_OK ? "开始输出" : "PWM ERROR", 800);
         }
         break;
 
@@ -528,19 +307,22 @@ static void do_action(void)
         bool busy = false;
         extern bool dap_usb_is_started(void);
         if (dap_usb_is_started() || usb_ttl_is_started()) busy = true;
-        pin_config_set_usb_mode(want);
+        if (pin_config_set_usb_mode(want) != ESP_OK) { toast("USB SAVE ERROR", 900); break; }
         if (busy) {
             toast("切换中", 600);
-            vTaskDelay(pdMS_TO_TICKS(1200));
+            dash_render();
+            vTaskDelay(pdMS_TO_TICKS(600));
             esp_restart();
         } else {
+            esp_err_t err = ESP_OK;
             if (want == USB_MODE_DAP) {
                 extern esp_err_t dap_usb_start(void);
-                dap_usb_start();
+                err = dap_usb_start();
             } else if (want == USB_MODE_TTL) {
-                usb_ttl_start();
+                err = usb_ttl_start();
             }
-            toast("已切换", 800);
+            if (err != ESP_OK) pin_config_set_usb_mode(USB_MODE_OFF);
+            toast(err == ESP_OK ? "已切换" : "USB ERROR", 800);
         }
         break;
     }
@@ -553,6 +335,7 @@ static void handle(void)
 {
     for (;;) {
         dash_cmd_t c = take_cmd();
+        if (c == CMD_NEXT || c == CMD_PREV || c == CMD_HOME) s_toast_until_us = 0;
         switch (c) {
         case CMD_NEXT: s_screen = (screen_t)((s_screen + 1) % SCR_COUNT); break;
         case CMD_PREV: s_screen = (screen_t)((s_screen + SCR_COUNT - 1) % SCR_COUNT); break;
@@ -589,12 +372,12 @@ static void rx_append_byte(uint8_t b)
 {
     if (s_rx_hex) {
         static const char h[] = "0123456789ABCDEF";
-        char trip[3] = { h[b >> 4], h[b & 0xF], ' ' };
-        for (int j = 0; j < 3; j++) {
-            if (s_rx_col >= COLS) rx_newline();
-            s_rx[s_rx_head][s_rx_col++] = trip[j];
-            s_rx[s_rx_head][s_rx_col] = '\0';
-        }
+        /* Each pair must stay on the same line, even across packets. */
+        if (s_rx_col + 3 > COLS) rx_newline();
+        if (s_rx_col) s_rx[s_rx_head][s_rx_col++] = ' ';
+        s_rx[s_rx_head][s_rx_col++] = h[b >> 4];
+        s_rx[s_rx_head][s_rx_col++] = h[b & 0xF];
+        s_rx[s_rx_head][s_rx_col] = 0;
     } else {
         char c = (b >= 0x20 && b < 0x7F) ? (char)b : '.';
         if (s_rx_col >= COLS) rx_newline();
@@ -608,12 +391,17 @@ void dash_push_rx(const uint8_t *data, uint32_t len)
     if (!data || !len) return;
     portENTER_CRITICAL(&s_rx_mux);
     for (uint32_t i = 0; i < len; i++) {
-        char c = (char)data[i];
-        if (c == '\n') { rx_newline(); continue; }
-        if (c == '\r') continue;
-        rx_append_byte((uint8_t)c);
+        uint8_t b = data[i];
+        if (!s_rx_hex && b == '\r') continue;
+        if (s_rx_pending_line) {
+            rx_newline();
+            s_rx_pending_line = false;
+        }
+        if (s_rx_used == 0) s_rx_used = 1;
+        /* Keep both completed lines visible until the next byte arrives. */
+        if (!s_rx_hex && b == '\n') s_rx_pending_line = true;
+        else rx_append_byte(b);
     }
-    if (s_rx_used == 0) s_rx_used = 1;
     portEXIT_CRITICAL(&s_rx_mux);
     kick();
 }
@@ -623,11 +411,17 @@ void dash_push_tx(const uint8_t *data, uint32_t len)
     dash_push_rx(data, len);
 }
 
+static void clear_rx_locked(void)
+{
+    s_rx_pending_line = false;
+    s_rx_head = 0; s_rx_used = 0; s_rx_col = 0;
+    memset(s_rx, 0, sizeof(s_rx));
+}
+
 void dash_clear_rx(void)
 {
     portENTER_CRITICAL(&s_rx_mux);
-    s_rx_head = 0; s_rx_used = 0; s_rx_col = 0;
-    memset(s_rx, 0, sizeof(s_rx));
+    clear_rx_locked();
     portEXIT_CRITICAL(&s_rx_mux);
     kick();
 }

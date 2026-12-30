@@ -97,6 +97,9 @@ void oled_text(int x, int y, const char *text, bool inv);
 
 /* ---- Remote mirroring (HTTP / WS screen preview) ---- */
 const uint8_t *oled_get_fb(void);
+/* Last complete I2C transfer, safe to read during redraw. */
+uint32_t oled_frame_count(void);
+bool oled_snapshot(uint8_t out[OLED_FB_BYTES]);
 
 #ifdef __cplusplus
 }

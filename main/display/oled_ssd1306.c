@@ -9,6 +9,7 @@
  *   - font8x16.h  : 8x16 ASCII (VGA derived), same as before
  */
 #include "oled_ssd1306.h"
+#include "freertos/FreeRTOS.h"
 #include "pinout.h"
 #include "font8x16.h"
 
@@ -35,6 +36,11 @@ static bool s_ready = false;
 
 /* One page of pixels + the control byte in front of it. */
 static uint8_t s_fb[OLED_FB_BYTES];
+static uint8_t s_presented[OLED_FB_BYTES];
+static bool s_has_frame;
+static uint32_t s_frames;
+static portMUX_TYPE s_frame_mux = portMUX_INITIALIZER_UNLOCKED;
+
 static uint8_t s_tx[1 + OLED_CHUNK];
 
 /* ------------------------------------------------------------------ */
@@ -165,6 +171,12 @@ esp_err_t oled_flush(void)
         esp_err_t err = i2c_master_transmit(s_dev, s_tx, n + 1, 100);
         if (err != ESP_OK) return err;
     }
+    /* Publish only after all eight pages reached the panel. */
+    portENTER_CRITICAL(&s_frame_mux);
+    memcpy(s_presented, s_fb, sizeof(s_presented));
+    s_has_frame = true;
+    ++s_frames;
+    portEXIT_CRITICAL(&s_frame_mux);
     return ESP_OK;
 }
 
@@ -302,6 +314,23 @@ void oled_text(int x, int y, const char *text, bool inv)
         if (cx >= 0) oled_char(cx, y, *p, inv);
         cx += OLED_CHAR_W;
     }
+}
+
+uint32_t oled_frame_count(void)
+{
+    portENTER_CRITICAL(&s_frame_mux);
+    uint32_t count = s_frames;
+    portEXIT_CRITICAL(&s_frame_mux);
+    return count;
+}
+
+bool oled_snapshot(uint8_t out[OLED_FB_BYTES])
+{
+    portENTER_CRITICAL(&s_frame_mux);
+    bool valid = s_has_frame;
+    if (valid) memcpy(out, s_presented, OLED_FB_BYTES);
+    portEXIT_CRITICAL(&s_frame_mux);
+    return valid;
 }
 
 const uint8_t *oled_get_fb(void)

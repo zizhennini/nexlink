@@ -8,7 +8,7 @@ idf_component_register(SRCS
                        "i2c_mon.c"
                        "buttons/buttons.c"
                        "display/oled_ssd1306.c"
-                       "display/dash_ui.c"
+                       "display/dash_ui.c" "display/dash_view.c"
                        "net/tcp_server.c"
                        "net/http_status.c"
                        # WebSocket push (real-time UART stream to the web UI)
