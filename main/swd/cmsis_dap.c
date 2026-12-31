@@ -25,7 +25,7 @@
 static const char *TAG = "dap";
 
 static bool s_connected = false;
-static uint32_t s_clock_hz = 1000000;  /* placeholder, not used by bit-bang */
+static uint32_t s_clock_hz = 100000;
 
 /* DAP_TransferConfigure parameters (defaults per spec). */
 static uint8_t  s_idle_cycles = 0;
@@ -175,6 +175,7 @@ static int handle_swj_clock(const uint8_t *req, int req_len,
     (void)req_len; (void)resp_max;
     if (req_len >= 5) {
         s_clock_hz = req[1] | (req[2] << 8) | (req[3] << 16) | ((uint32_t)req[4] << 24);
+        swd_set_clock_hz(s_clock_hz);
         ESP_LOGI(TAG, "SWJ_CLOCK %lu Hz", (unsigned long)s_clock_hz);
     }
     resp[0] = DAP_SWJ_CLOCK;
@@ -323,6 +324,32 @@ static int handle_transfer(const uint8_t *req, int req_len,
         esp_err_t err = ESP_FAIL;
         uint32_t data = 0;
 
+        /* Pipeline adjacent MEM-AP DRW reads. Drain exactly once via RDBUFF.
+         * Never replay an accepted access after a parity error. */
+        if (swd_pipeline_enabled() && request == 0x0f && i + 1 < count && pos < req_len && req[pos] == request) {
+            int run = 1;
+            while (i + run < count && pos + run - 1 < req_len &&
+                   req[pos + run - 1] == request) ++run;
+            if (dpos + 4 * run > resp_max) { value = DAP_TRANSFER_ERROR; break; }
+            for (int j = 0; j <= run; ++j) {
+                for (uint16_t retry = 0; retry < s_wait_retry; ++retry) {
+                    if (s_abort_requested) { value = DAP_TRANSFER_ERROR; break; }
+                    err = j == run ? swd_read_dp(0x0c, &data) : swd_post_read(addr, &data);
+                    value = transfer_status(err);
+                    if (value != DAP_TRANSFER_WAIT) break;
+                }
+                if (value != DAP_TRANSFER_OK) break;
+                if (j) {
+                    for (int shift = 0; shift < 32; shift += 8)
+                        resp[dpos++] = (uint8_t)(data >> shift);
+                    ++done;
+                }
+            }
+            if (value != DAP_TRANSFER_OK) break;
+            pos += run - 1;
+            i += run - 1;
+            continue;
+        }
         if (is_read) {
             if (request & DAP_TRANSFER_MATCH) {
                 /* A match read carries 4 extra request bytes (match value +

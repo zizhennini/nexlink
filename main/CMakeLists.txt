@@ -73,6 +73,6 @@ idf_component_register(SRCS
                        # managed one, so its name carries the registry namespace.
                        # `usb` is what actually owns the OTG PHY (usb_new_phy) and
                        # is a private dependency of CherryUSB's ESP port.
-                       cherry-embedded__cherryusb
+                       cherry-embedded__cherryusb espressif__cjson
                        usb
                        )

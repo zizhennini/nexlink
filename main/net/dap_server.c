@@ -13,12 +13,14 @@
  */
 #include "dap_server.h"
 #include "cmsis_dap.h"
+#include "swd_bridge.h"
 #include <string.h>
 #include <errno.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "lwip/sockets.h"
 #include "esp_log.h"
+#include "esp_wifi.h"
 
 static const char *TAG = "dap_srv";
 
@@ -64,12 +66,18 @@ static void dap_client_task(void *arg)
         return;
     }
 
+    /* Avoid DTIM latency only while a debug client owns this socket. */
+    wifi_ps_type_t previous_ps = WIFI_PS_NONE;
+    bool restore_ps = esp_wifi_get_ps(&previous_ps) == ESP_OK &&
+                      previous_ps != WIFI_PS_NONE && esp_wifi_set_ps(WIFI_PS_NONE) == ESP_OK;
+
     /* Receive timeout so a half-open connection cannot wedge us forever,
      * plus TCP keepalive to actually notice dead peers while idle. */
     struct timeval tv = { .tv_sec = DAP_TIMEOUT_S };
     setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     int opt = 1;
     setsockopt(sock, SOL_SOCKET, SO_KEEPALIVE, &opt, sizeof(opt));
+    setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &opt, sizeof(opt));
 
     ESP_LOGI(TAG, "client connected (fd=%d)", sock);
 
@@ -100,7 +108,7 @@ static void dap_client_task(void *arg)
                 int count = rxbuf[2];
                 if (count > (DAP_BUF_SIZE - 3) / 5) goto disconnect; /* malformed */
                 for (int i = 0; i < count; i++) {
-                    int off = 3 + i * 5;
+                    int off = 1 + payload_len; /* read requests occupy one byte */
                     if (!recv_exact(sock, rxbuf + off, 1)) goto disconnect;
                     payload_len++;
                     uint8_t r = rxbuf[off];
@@ -180,6 +188,8 @@ static void dap_client_task(void *arg)
     }
 
 disconnect:
+    swd_set_clock_hz(100000);
+    if (restore_ps) esp_wifi_set_ps(previous_ps);
     ESP_LOGI(TAG, "client disconnected (fd=%d)", sock);
     close(sock);
     free(rxbuf);

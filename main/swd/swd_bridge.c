@@ -18,7 +18,16 @@ static const char *TAG = "swd";
  * tick, so we use it for consistent SWCLK timing.
  */
 #include "esp_rom_sys.h"
-#define SWD_HALF_CLK_US   5   /* 100 kHz */
+static uint32_t s_half_us = 5;
+bool swd_pipeline_enabled(void) { return s_half_us <= 2; }
+void swd_set_clock_hz(uint32_t hz)
+{
+    /* Nominal range 10-500 kHz. GPIO overhead reduces actual rate. */
+    if (hz < 10000) hz = 10000;
+    if (hz > 500000) hz = 500000;
+    s_half_us = (500000U + hz - 1) / hz;
+}
+#define SWD_HALF_CLK_US s_half_us
 
 /* ---- DP register addresses (APnDP=0 for DP, 1 for AP) ---- */
 #define SWD_DP_IDCODE     0x0   /* R */
@@ -326,6 +335,14 @@ static esp_err_t swd_select_ap_bank(uint32_t addr)
         s_current_ap_sel = needed;
     }
     return err;
+}
+
+esp_err_t swd_post_read(uint32_t addr, uint32_t *previous)
+{
+    if (!s_swd_init) return ESP_ERR_INVALID_STATE;
+    esp_err_t err = swd_select_ap_bank(addr);
+    if (err != ESP_OK) return err;
+    return swd_transfer(true, true, addr, 0, previous);
 }
 
 esp_err_t swd_read_ap(uint32_t addr, uint32_t *data)

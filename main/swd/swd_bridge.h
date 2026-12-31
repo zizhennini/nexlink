@@ -13,6 +13,7 @@ extern "C" {
 
 /* Configure SWCLK=IO13 (out), SWDIO=IO14 (open-drain bi-dir), NRST=IO12 (out). */
 esp_err_t swd_init(void);
+void swd_set_clock_hz(uint32_t hz);
 
 /* >50 SWCLK cycles with SWDIO high. */
 void swd_line_reset(void);
@@ -27,6 +28,9 @@ esp_err_t swd_read_idcode(uint32_t *idcode);
 /* DP / AP register access. addr = 0..3 (banks handled via SELECT). */
 esp_err_t swd_read_dp(uint32_t addr, uint32_t *data);
 esp_err_t swd_write_dp(uint32_t addr, uint32_t data);
+/* Issue an AP read and return the previous posted word, not RDBUFF. */
+bool swd_pipeline_enabled(void);
+esp_err_t swd_post_read(uint32_t addr, uint32_t *previous);
 esp_err_t swd_read_ap(uint32_t addr, uint32_t *data);
 esp_err_t swd_write_ap(uint32_t addr, uint32_t data);
 
